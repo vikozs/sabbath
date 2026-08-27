@@ -1,0 +1,87 @@
+version: 2
+
+project_name: sabbath
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: sabbath
+    main: ./cmd/sabbath
+    binary: sabbath
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+
+archives:
+  - id: sabbath
+    builds: [sabbath]
+    name_template: >-
+      {{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}
+    format: tar.gz
+    format_overrides:
+      - goos: windows
+        format: zip
+    files:
+      - LICENSE
+      - README.md
+
+checksum:
+  name_template: "checksums.txt"
+  algorithm: sha256
+
+# Keyless cosign signature of the checksums file (GitHub OIDC).
+signs:
+  - cmd: cosign
+    signature: "${artifact}.sig"
+    certificate: "${artifact}.pem"
+    args:
+      - sign-blob
+      - "--yes"
+      - "--output-signature=${signature}"
+      - "--output-certificate=${certificate}"
+      - "${artifact}"
+    artifacts: checksum
+
+# Container image for the clock Deployment, built with ko (no Dockerfile),
+# distroless nonroot, multi-arch. Pushed on tag from the release workflow.
+kos:
+  - id: sabbath-image
+    build: sabbath
+    base_image: cgr.dev/chainguard/static:latest
+    repository: ghcr.io/vikozs/sabbath
+    platforms:
+      - linux/amd64
+      - linux/arm64
+    tags:
+      - "{{ .Version }}"
+      - latest
+    bare: true
+    preserve_import_paths: false
+    sbom: none
+
+release:
+  draft: false
+  prerelease: auto
+  footer: |
+    ## Container image
+    `ghcr.io/vikozs/sabbath:{{ .Version }}` (multi-arch, distroless). Used by the
+    clock Deployment. Verify the checksums signature with cosign (keyless):
+    ```
+    cosign verify-blob --certificate checksums.txt.pem \
+      --signature checksums.txt.sig \
+      --certificate-identity-regexp 'https://github.com/vikozs/sabbath.*' \
+      --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+      checksums.txt
+    ```
+
+changelog:
+  sort: asc
+  filters:
+    exclude: ["^docs:", "^test:", "^chore:"]

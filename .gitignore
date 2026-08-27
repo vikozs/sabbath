@@ -1,0 +1,5 @@
+/dist/
+/sabbath
+*.out
+*.test
+.DS_Store

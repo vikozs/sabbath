@@ -1,0 +1,13 @@
+{
+  "namespace": "sabbath-system",
+  "timezone": "Europe/Ljubljana",
+  "mode": "warn",
+  "windows": [
+    { "name": "weekend", "startDay": "fri", "startTime": "16:00", "endDay": "mon", "endTime": "06:00" }
+  ],
+  "exemptGroups": ["sabbath-breakglass", "system:masters"],
+  "exemptAllServiceAccounts": true,
+  "exemptNodes": true,
+  "gatedServiceAccounts": [],
+  "exemptNamespaces": ["kube-system", "kube-node-lease", "kube-public"]
+}
