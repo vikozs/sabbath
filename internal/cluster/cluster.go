@@ -40,30 +40,71 @@ func Apply(ctx context.Context, manifests string) (string, error) {
 	return run(ctx, []string{"apply", "-f", "-"}, manifests)
 }
 
-// Delete pipes manifests into `kubectl delete --ignore-not-found -f -`.
-func Delete(ctx context.Context, manifests string) (string, error) {
-	return run(ctx, []string{"delete", "--ignore-not-found", "-f", "-"}, manifests)
+// DeleteObjects deletes objects by name. A resource type the cluster does not
+// have (cert-manager, or the admission policies before 1.30) counts as gone.
+func DeleteObjects(ctx context.Context, typ, ns string, names []string) (string, error) {
+	args := []string{"delete", typ, "--ignore-not-found"}
+	if ns != "" {
+		args = append([]string{"-n", ns}, args...)
+	}
+	out, err := run(ctx, append(args, names...), "")
+	if err != nil && strings.Contains(err.Error(), "the server doesn't have a resource type") {
+		return out, nil
+	}
+	return out, err
+}
+
+// Param is the live param ConfigMap.
+type Param struct {
+	Data map[string]string
+	// ResourceVersion makes a later patch conditional: it fails with a conflict
+	// when somebody changed the param in between.
+	ResourceVersion string
+}
+
+// configMap is the part of a ConfigMap we read.
+type configMap struct {
+	Metadata struct {
+		ResourceVersion string `json:"resourceVersion"`
+	} `json:"metadata"`
+	Data map[string]string `json:"data"`
+}
+
+// patchBody builds the merge patch; resourceVersion "" means unconditional.
+func patchBody(data map[string]string, resourceVersion string) []byte {
+	m := map[string]any{"data": data}
+	if resourceVersion != "" {
+		m["metadata"] = map[string]any{"resourceVersion": resourceVersion}
+	}
+	b, _ := json.Marshal(m)
+	return b
+}
+
+// IsConflict reports whether a patch failed because the object had changed.
+func IsConflict(err error) bool {
+	return err != nil && (strings.Contains(err.Error(), "409 Conflict") ||
+		strings.Contains(err.Error(), "the object has been modified"))
 }
 
 // PatchParam merge-patches the param ConfigMap's data via kubectl.
-func PatchParam(ctx context.Context, ns, name string, data map[string]string) (string, error) {
-	payload, _ := json.Marshal(map[string]any{"data": data})
-	return run(ctx, []string{"-n", ns, "patch", "configmap", name, "--type", "merge", "-p", string(payload)}, "")
+func PatchParam(ctx context.Context, ns, name string, data map[string]string, resourceVersion string) (string, error) {
+	return run(ctx, []string{"-n", ns, "patch", "configmap", name, "--type", "merge", "-p", string(patchBody(data, resourceVersion))}, "")
 }
 
-// GetParamActive reads the current active flag via kubectl (for status --cluster).
-func GetParamActive(ctx context.Context, ns, name string) (map[string]string, error) {
-	out, err := run(ctx, []string{"-n", ns, "get", "configmap", name, "-o", "json"}, "")
+// GetParam reads the param via kubectl. It returns nil when there is none.
+func GetParam(ctx context.Context, ns, name string) (*Param, error) {
+	out, err := run(ctx, []string{"-n", ns, "get", "configmap", name, "--ignore-not-found", "-o", "json"}, "")
 	if err != nil {
 		return nil, err
 	}
-	var cm struct {
-		Data map[string]string `json:"data"`
+	if strings.TrimSpace(out) == "" {
+		return nil, nil
 	}
+	var cm configMap
 	if err := json.Unmarshal([]byte(out), &cm); err != nil {
 		return nil, err
 	}
-	return cm.Data, nil
+	return &Param{Data: cm.Data, ResourceVersion: cm.Metadata.ResourceVersion}, nil
 }
 
 func run(ctx context.Context, args []string, stdin string) (string, error) {
@@ -93,7 +134,26 @@ const saDir = "/var/run/secrets/kubernetes.io/serviceaccount"
 type InCluster struct {
 	BaseURL string
 	Token   string
-	client  *http.Client
+	// TokenFile, when set, is read before every request: the kubelet replaces the
+	// projected token before it expires.
+	TokenFile string
+	client    *http.Client
+}
+
+// authorize adds the bearer token.
+func (c *InCluster) authorize(req *http.Request) error {
+	token := c.Token
+	if c.TokenFile != "" {
+		b, err := os.ReadFile(c.TokenFile)
+		if err != nil {
+			return fmt.Errorf("read service account token: %w", err)
+		}
+		token = strings.TrimSpace(string(b))
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	return nil
 }
 
 // NewInCluster builds an InCluster client from the standard in-pod locations.
@@ -102,8 +162,7 @@ func NewInCluster() (*InCluster, error) {
 	if host == "" || port == "" {
 		return nil, fmt.Errorf("not running in a cluster (KUBERNETES_SERVICE_HOST unset)")
 	}
-	token, err := os.ReadFile(saDir + "/token")
-	if err != nil {
+	if _, err := os.ReadFile(saDir + "/token"); err != nil {
 		return nil, fmt.Errorf("read service account token: %w", err)
 	}
 	ca, err := os.ReadFile(saDir + "/ca.crt")
@@ -115,8 +174,8 @@ func NewInCluster() (*InCluster, error) {
 		return nil, fmt.Errorf("invalid cluster CA")
 	}
 	return &InCluster{
-		BaseURL: fmt.Sprintf("https://%s:%s", host, port),
-		Token:   strings.TrimSpace(string(token)),
+		BaseURL:   fmt.Sprintf("https://%s:%s", host, port),
+		TokenFile: saDir + "/token",
 		client: &http.Client{
 			Timeout:   15 * time.Second,
 			Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}},
@@ -124,8 +183,8 @@ func NewInCluster() (*InCluster, error) {
 	}, nil
 }
 
-// GetConfigMapData reads a ConfigMap's data via the in-cluster API.
-func (c *InCluster) GetConfigMapData(ctx context.Context, ns, name string) (map[string]string, error) {
+// GetParam reads the param via the in-cluster API.
+func (c *InCluster) GetParam(ctx context.Context, ns, name string) (*Param, error) {
 	if c.client == nil {
 		c.client = &http.Client{Timeout: 15 * time.Second}
 	}
@@ -135,8 +194,8 @@ func (c *InCluster) GetConfigMapData(ctx context.Context, ns, name string) (map[
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
-	if c.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.Token)
+	if err := c.authorize(req); err != nil {
+		return nil, err
 	}
 	resp, err := c.client.Do(req)
 	if err != nil {
@@ -147,30 +206,28 @@ func (c *InCluster) GetConfigMapData(ctx context.Context, ns, name string) (map[
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 		return nil, fmt.Errorf("get configmap %s/%s: %s: %s", ns, name, resp.Status, strings.TrimSpace(string(b)))
 	}
-	var cm struct {
-		Data map[string]string `json:"data"`
-	}
+	var cm configMap
 	if err := json.NewDecoder(resp.Body).Decode(&cm); err != nil {
 		return nil, err
 	}
-	return cm.Data, nil
+	return &Param{Data: cm.Data, ResourceVersion: cm.Metadata.ResourceVersion}, nil
 }
 
 // PatchConfigMapData applies a strategic-merge patch to a ConfigMap's data.
-func (c *InCluster) PatchConfigMapData(ctx context.Context, ns, name string, data map[string]string) error {
+func (c *InCluster) PatchConfigMapData(ctx context.Context, ns, name string, data map[string]string, resourceVersion string) error {
 	if c.client == nil {
 		c.client = &http.Client{Timeout: 15 * time.Second}
 	}
 	url := fmt.Sprintf("%s/api/v1/namespaces/%s/configmaps/%s", c.BaseURL, ns, name)
-	body, _ := json.Marshal(map[string]any{"data": data})
+	body := patchBody(data, resourceVersion)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, url, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/merge-patch+json")
 	req.Header.Set("Accept", "application/json")
-	if c.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.Token)
+	if err := c.authorize(req); err != nil {
+		return err
 	}
 	resp, err := c.client.Do(req)
 	if err != nil {

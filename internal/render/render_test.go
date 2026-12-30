@@ -65,9 +65,9 @@ func TestGatedServiceAccountAppearsInCEL(t *testing.T) {
 	if !strings.Contains(p, "argocd-application-controller") {
 		t.Error("gated service account must be carved out of the SA exemption in the CEL")
 	}
-	// The carve-out must be the AND-not form, not a bare exemption.
-	if !strings.Contains(p, "startsWith('system:serviceaccount:') && !(request.userInfo.username in [") {
-		t.Error("gated SA must be expressed as: is-SA AND not-in-gated-list")
+	// The gated list must win over every exemption, as in policy.Decide.
+	if !strings.Contains(p, "request.userInfo.username in ['system:serviceaccount:argocd:argocd-application-controller'] || !(") {
+		t.Error("gated SA must be expressed as: in-gated-list OR not-exempt")
 	}
 }
 
@@ -142,5 +142,63 @@ func TestWebhookCertManagerToggle(t *testing.T) {
 	}
 	if strings.Contains(out, "cert-manager.io/inject-ca-from") {
 		t.Error("cert-manager disabled: no CA-injection annotation")
+	}
+}
+
+func TestWebhookPodsRollWhenTheConfigChanges(t *testing.T) {
+	sum := func(mode string) string {
+		cfg := config.Defaults()
+		cfg.Backend, cfg.Mode = "webhook", mode
+		_, after, ok := strings.Cut(Webhook(cfg), "sabbath.io/config-checksum: ")
+		if !ok {
+			t.Fatal("the pod template has no config checksum")
+		}
+		line, _, _ := strings.Cut(after, "\n")
+		return line
+	}
+	if sum("warn") == sum("enforce") {
+		t.Error("switching warn to enforce must change the pod template")
+	}
+	if sum("warn") != sum("warn") {
+		t.Error("the checksum must be stable")
+	}
+}
+
+func TestNamespacesAreGatedWithoutTheLabelSelector(t *testing.T) {
+	docs := strings.Split(Policy(config.Defaults()), "---\n")
+	if len(docs) != 2 {
+		t.Fatalf("want 2 policies, got %d", len(docs))
+	}
+	if strings.Contains(docs[0], `"namespaces"`) || !strings.Contains(docs[0], "sabbath.io/exempt") {
+		t.Error("the first policy is for the other resources and honours the label")
+	}
+	if !strings.Contains(docs[1], `"namespaces"`) || strings.Contains(docs[1], "sabbath.io/exempt") {
+		t.Error("the request that adds the label must not be able to exempt itself")
+	}
+}
+
+func TestCELStringsAreEscaped(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.ExemptUsers = []string{`CORP\alice`}
+	cfg.ExemptGroups = []string{"o'brien-team"}
+	p := Policy(cfg)
+	if !strings.Contains(p, `'CORP\\alice'`) || !strings.Contains(p, `'o\'brien-team'`) {
+		t.Errorf("names are not escaped:\n%s", p)
+	}
+}
+
+func TestNoEmptySelectorValues(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.ExemptNamespaces = nil
+	if strings.Contains(Policy(cfg), "values: []") {
+		t.Error("Kubernetes rejects NotIn with no values")
+	}
+}
+
+func TestWindowNameIsQuoted(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Windows[0].Name = "weekend #1"
+	if !strings.Contains(Clock(cfg), `- "--window=weekend #1:fri:16:00:mon:06:00"`) {
+		t.Error("the window argument must be quoted")
 	}
 }

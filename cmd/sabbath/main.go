@@ -10,12 +10,16 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
 	"flag"
 	"fmt"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"time"
+	_ "time/tzdata" // Windows has no system timezone database
 
 	"github.com/vikozs/sabbath/internal/clock"
 	"github.com/vikozs/sabbath/internal/cluster"
@@ -33,7 +37,8 @@ const usage = `sabbath - a scheduled read-only window (change freeze) for your c
 USAGE
   sabbath render     [flags]              Print the manifests (no cluster needed)
   sabbath install    [flags]              Render and apply them
-  sabbath uninstall  [flags]              Remove all sabbath objects
+  sabbath uninstall  [--delete-namespace] [flags]
+                                          Remove all sabbath objects (either backend)
   sabbath status     [--cluster] [flags]  Is the freeze active now?
   sabbath windows    [flags]              Show the schedule and next transitions
   sabbath simulate   [flags]              What would be blocked, for whom, when
@@ -46,7 +51,7 @@ USAGE
 COMMON FLAGS
   --config <file>          JSON config file (overlays the defaults)
   --timezone <IANA>        e.g. Europe/Ljubljana
-  --window name:sd:st:ed:et  Repeatable; replaces default windows (e.g. weekend:fri:16:00:mon:06:00)
+  --window name:sd:HH:MM:ed:HH:MM  Repeatable; replaces default windows (e.g. weekend:fri:16:00:mon:06:00)
   --mode off|warn|enforce  warn (default) reports without blocking; enforce blocks
   --backend vap|webhook    vap (default, k8s 1.30+) or webhook (older clusters)
   --namespace <ns>         Where the param + clock live (default sabbath-system)
@@ -55,9 +60,21 @@ COMMON FLAGS
   --image <ref>            Controller image for the clock Deployment
 
 sabbath never blocks reads. It blocks mutating changes by non-exempt human
-subjects to gated resources while a freeze window is active. All service accounts
-and nodes are exempt by default, so controllers keep running.
+subjects to gated resources while a freeze window is active. All service accounts,
+nodes and control-plane components are exempt by default, so controllers keep
+running.
 `
+
+// releaseVersion matches the version goreleaser stamps into a build.
+var releaseVersion = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$`)
+
+func init() {
+	// A released CLI installs the controller it was released with, not whatever
+	// "latest" points to when a pod restarts.
+	if releaseVersion.MatchString(version) && !strings.Contains(version, "-dev") && !strings.Contains(version, "SNAPSHOT") {
+		config.DefaultImage = "ghcr.io/vikozs/sabbath:" + version
+	}
+}
 
 func main() {
 	if len(os.Args) < 2 {
@@ -176,8 +193,7 @@ func parseWindows(specs []string) ([]config.WindowSpec, error) {
 	var out []config.WindowSpec
 	for _, s := range specs {
 		p := strings.Split(s, ":")
-		// name:sd:sHH:sMM? No - time has a colon. Expect name:sd:st:ed:et where
-		// st/et are HH:MM, so split yields name,sd,HH,MM,ed,HH,MM (7 parts).
+		// The times have a colon themselves, so a spec splits into 7 parts.
 		if len(p) == 7 {
 			out = append(out, config.WindowSpec{
 				Name: p[0], StartDay: p[1], StartTime: p[2] + ":" + p[3],
@@ -209,39 +225,76 @@ func cmdInstall(args []string) int {
 	if err != nil {
 		return fail(err)
 	}
-	manifests := render.All(cfg)
+	stale := render.Stale(cfg)
 	if *dryRun {
-		fmt.Print(manifests)
+		fmt.Print(render.All(cfg))
+		fmt.Fprintln(os.Stderr, "[dry-run] an existing param keeps its live value; these would be removed if present:")
+		for _, o := range stale {
+			fmt.Fprintf(os.Stderr, "[dry-run]   %s: %s\n", o.Type, strings.Join(o.Names, ", "))
+		}
 		return 0
 	}
-	out, err := cluster.Apply(context.Background(), manifests)
+	ctx := context.Background()
+	param, err := cluster.GetParam(ctx, cfg.Namespace, cfg.ParamName)
+	if err != nil {
+		return fail(err)
+	}
+	// The param belongs to the clock once it exists. Applying it again would
+	// reset active to "false" and open the cluster in the middle of a freeze.
+	manifests := render.All(cfg)
+	if param != nil {
+		manifests = render.Update(cfg)
+	}
+	out, err := cluster.Apply(ctx, manifests)
 	fmt.Print(out)
 	if err != nil {
 		return fail(err)
 	}
-	fmt.Printf("sabbath installed in %s, mode=%s. It is inactive now; the clock will freeze on schedule.\n", cfg.Namespace, cfg.Mode)
+	if err := deleteAll(ctx, stale); err != nil {
+		return fail(fmt.Errorf("applied, but objects of an earlier mode or backend are still there: %w", err))
+	}
+	state := "It is inactive now; the clock will freeze on schedule."
+	if param != nil {
+		state = "The current freeze state was kept."
+	}
+	fmt.Printf("sabbath installed in %s, mode=%s. %s\n", cfg.Namespace, cfg.Mode, state)
 	if cfg.Mode == "enforce" {
 		fmt.Println("mode is ENFORCE: gated human changes will be denied during windows. Run a few weeks in --mode warn first if unsure.")
 	}
 	return 0
 }
 
+// deleteAll deletes every object it can and reports all failures.
+func deleteAll(ctx context.Context, objects []render.Object) error {
+	var errs []error
+	for _, o := range objects {
+		out, err := cluster.DeleteObjects(ctx, o.Type, o.Namespace, o.Names)
+		fmt.Print(out)
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
 func cmdUninstall(args []string) int {
 	c := newCommon("uninstall")
+	deleteNS := c.fs.Bool("delete-namespace", false, "also delete the namespace, with everything else in it")
 	_ = c.fs.Parse(args)
 	cfg, err := c.resolve()
 	if err != nil {
 		return fail(err)
 	}
-	// Render with a binding present so delete removes it even if currently off.
-	cfg2 := cfg
-	if cfg2.Mode == "off" {
-		cfg2.Mode = "warn"
+	objects := render.Owned(cfg)
+	if *deleteNS {
+		objects = append(objects, render.Object{Type: "namespaces", Names: []string{cfg.Namespace}})
 	}
-	out, err := cluster.Delete(context.Background(), render.All(cfg2))
-	fmt.Print(out)
-	if err != nil {
+	if err := deleteAll(context.Background(), objects); err != nil {
 		return fail(err)
+	}
+	fmt.Println("sabbath removed.")
+	if !*deleteNS {
+		fmt.Printf("Namespace %s was kept (it may hold other things). Remove it with --delete-namespace.\n", cfg.Namespace)
 	}
 	return 0
 }
@@ -255,10 +308,11 @@ func cmdStatus(args []string) int {
 		return fail(err)
 	}
 	if *fromCluster {
-		data, err := cluster.GetParamActive(context.Background(), cfg.Namespace, cfg.ParamName)
+		param, err := readParam(context.Background(), nil, cfg.Namespace, cfg.ParamName)
 		if err != nil {
 			return fail(err)
 		}
+		data := param.Data
 		fmt.Printf("cluster param %s/%s: active=%q reason=%q until=%q\n",
 			cfg.Namespace, cfg.ParamName, data["active"], data["reason"], data["until"])
 		return 0
@@ -348,6 +402,9 @@ func cmdSimulate(args []string) int {
 		verdict = "BLOCKED"
 	}
 	fmt.Printf("verdict: %s (%s)\n", verdict, d.Reason)
+	if d.Blocked && req.Resource != "namespaces" {
+		fmt.Println("note: a namespace labelled sabbath.io/exempt=true is exempt; that cannot be checked without a cluster.")
+	}
 	if d.Blocked && cfg.Mode != "enforce" {
 		fmt.Printf("note: mode is %q, so in reality this would be %s, not denied.\n",
 			cfg.Mode, ternary(cfg.Mode == "warn", "warned + audited", "ignored"))
@@ -355,17 +412,65 @@ func cmdSimulate(args []string) int {
 	return 0
 }
 
+// paramFlags registers the flags that say where the param is, and returns a
+// function that resolves them after parsing.
+func paramFlags(fs *flag.FlagSet) func() (config.Config, error) {
+	cfgFile := fs.String("config", "", "JSON config file")
+	ns := fs.String("namespace", "", "param namespace override")
+	name := fs.String("param-name", "", "param name override")
+	return func() (config.Config, error) {
+		cfg, err := config.Load(*cfgFile)
+		if err != nil {
+			return cfg, err
+		}
+		if *ns != "" {
+			cfg.Namespace = *ns
+		}
+		if *name != "" {
+			cfg.ParamName = *name
+		}
+		return cfg, nil
+	}
+}
+
+// readParam reads the param through the in-cluster API, or kubectl when incl is
+// nil. A missing param is an error.
+func readParam(ctx context.Context, incl *cluster.InCluster, ns, name string) (*cluster.Param, error) {
+	if incl != nil {
+		return incl.GetParam(ctx, ns, name)
+	}
+	p, err := cluster.GetParam(ctx, ns, name)
+	if err == nil && p == nil {
+		err = fmt.Errorf("configmap %s/%s not found (is sabbath installed there?)", ns, name)
+	}
+	return p, err
+}
+
 func cmdLift(args []string) int {
 	fs := flag.NewFlagSet("lift", flag.ExitOnError)
 	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
 	reason := fs.String("reason", "", "why (e.g. an incident id) - required")
 	until := fs.String("until", "", "auto-resume at HH:MM today/tomorrow (default +2h)")
-	ns := fs.String("namespace", "sabbath-system", "param namespace")
-	name := fs.String("param-name", "sabbath-freeze", "param name")
-	tz := fs.String("timezone", "Europe/Ljubljana", "timezone for --until")
+	target := paramFlags(fs)
+	tz := fs.String("timezone", "", "timezone for --until (default: the one of the installation)")
 	_ = fs.Parse(args)
 	if *reason == "" {
 		return fail(fmt.Errorf("--reason is required (name the incident/change)"))
+	}
+	cfg, err := target()
+	if err != nil {
+		return fail(err)
+	}
+	ctx := context.Background()
+	if *tz == "" {
+		param, err := readParam(ctx, nil, cfg.Namespace, cfg.ParamName)
+		if err != nil {
+			return fail(err)
+		}
+		*tz = param.Data["timezone"]
+	}
+	if *tz == "" { // a param written by an older version
+		*tz = cfg.Timezone
 	}
 	loc, err := time.LoadLocation(*tz)
 	if err != nil {
@@ -377,6 +482,9 @@ func cmdLift(args []string) int {
 		if err != nil {
 			return fail(err)
 		}
+		if !overrideUntil.After(time.Now()) {
+			return fail(fmt.Errorf("--until %s is in the past", overrideUntil.In(loc).Format("Mon 2006-01-02 15:04 MST")))
+		}
 	}
 	data := map[string]string{
 		"active":        "false",
@@ -385,7 +493,7 @@ func cmdLift(args []string) int {
 		"reason":        "break-glass: " + *reason,
 		"until":         overrideUntil.In(loc).Format("2006-01-02 15:04 MST"),
 	}
-	out, err := cluster.PatchParam(context.Background(), *ns, *name, data)
+	out, err := cluster.PatchParam(ctx, cfg.Namespace, cfg.ParamName, data, "")
 	fmt.Print(out)
 	if err != nil {
 		return fail(err)
@@ -398,12 +506,15 @@ func cmdLift(args []string) int {
 func cmdResume(args []string) int {
 	fs := flag.NewFlagSet("resume", flag.ExitOnError)
 	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
-	ns := fs.String("namespace", "sabbath-system", "param namespace")
-	name := fs.String("param-name", "sabbath-freeze", "param name")
+	target := paramFlags(fs)
 	_ = fs.Parse(args)
+	cfg, err := target()
+	if err != nil {
+		return fail(err)
+	}
 	// Clear the override; the next reconcile sets active purely from schedule.
 	data := map[string]string{"override": "", "overrideUntil": ""}
-	out, err := cluster.PatchParam(context.Background(), *ns, *name, data)
+	out, err := cluster.PatchParam(context.Background(), cfg.Namespace, cfg.ParamName, data, "")
 	fmt.Print(out)
 	if err != nil {
 		return fail(err)
@@ -428,6 +539,9 @@ func cmdWebhook(args []string) int {
 	if !*serve {
 		return fail(fmt.Errorf("use: sabbath webhook --serve [--tls-cert ... --tls-key ...]"))
 	}
+	if (*certFile == "") != (*keyFile == "") {
+		return fail(fmt.Errorf("--tls-cert and --tls-key belong together; without TLS, give neither"))
+	}
 	cfg, err := config.Load(*cfgFile)
 	if err != nil {
 		return fail(err)
@@ -442,17 +556,11 @@ func cmdWebhook(args []string) int {
 		}
 	}
 	fetch := func() (bool, error) {
-		var data map[string]string
-		var e error
-		if incl != nil {
-			data, e = incl.GetConfigMapData(context.Background(), *ns, *name)
-		} else {
-			data, e = cluster.GetParamActive(context.Background(), *ns, *name)
+		param, err := readParam(context.Background(), incl, *ns, *name)
+		if err != nil {
+			return false, err
 		}
-		if e != nil {
-			return false, e
-		}
-		return data["active"] == "true", nil
+		return param.Data["active"] == "true", nil
 	}
 	poller := webhook.NewPoller(*interval, fetch)
 	go poller.Start(context.Background())
@@ -464,8 +572,13 @@ func cmdWebhook(args []string) int {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	fmt.Printf("sabbath webhook listening on %s (mode=%s, tls=%v)\n", *addr, cfg.Mode, *certFile != "")
-	if *certFile != "" && *keyFile != "" {
-		err = srv.ListenAndServeTLS(*certFile, *keyFile)
+	if *certFile != "" {
+		certs, cerr := webhook.NewCertReloader(*certFile, *keyFile)
+		if cerr != nil {
+			return fail(cerr)
+		}
+		srv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: certs.GetCertificate}
+		err = srv.ListenAndServeTLS("", "")
 	} else {
 		err = srv.ListenAndServe()
 	}
@@ -508,45 +621,39 @@ func cmdReconcile(args []string) int {
 	}
 
 	var incl *cluster.InCluster
-	if *inCluster && !*dryRun {
+	if *inCluster {
 		incl, err = cluster.NewInCluster()
 		if err != nil {
 			return fail(err)
 		}
 	}
 
-	once := func() error {
-		now := time.Now()
-		ctx := context.Background()
-
-		// Read current param so a break-glass override survives the loop.
-		var current map[string]string
-		if !*dryRun {
-			var gerr error
-			if *inCluster {
-				current, gerr = incl.GetConfigMapData(ctx, *ns, *name)
-			} else {
-				current, gerr = cluster.GetParamActive(ctx, *ns, *name)
-			}
-			if gerr != nil {
-				// First run before the param exists, or transient: proceed from
-				// schedule only rather than failing the whole loop.
-				current = map[string]string{}
-			}
+	read := func(ctx context.Context) (*cluster.Param, error) {
+		return readParam(ctx, incl, *ns, *name)
+	}
+	write := func(ctx context.Context, data map[string]string, rv string) error {
+		if incl != nil {
+			return incl.PatchConfigMapData(ctx, *ns, *name, data, rv)
 		}
-
-		data := clock.Desired(sch, now, current)
-
-		if *dryRun {
-			fmt.Printf("[dry-run] %s -> active=%s reason=%q until=%q\n",
-				now.In(sch.Location).Format("15:04:05"), data["active"], data["reason"], data["until"])
-			return nil
-		}
-		if *inCluster {
-			return incl.PatchConfigMapData(ctx, *ns, *name, data)
-		}
-		_, err := cluster.PatchParam(ctx, *ns, *name, data)
+		_, err := cluster.PatchParam(ctx, *ns, *name, data, rv)
 		return err
+	}
+	once := func() error {
+		ctx := context.Background()
+		if !*dryRun {
+			return reconcile(ctx, sch, time.Now(), read, write)
+		}
+		var current map[string]string
+		if param, err := read(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "[dry-run] cannot read the param, showing the schedule only (a lift would not be seen): %v\n", err)
+		} else {
+			current = param.Data
+		}
+		now := time.Now()
+		data := clock.Desired(sch, now, current)
+		fmt.Printf("[dry-run] %s -> active=%s reason=%q until=%q\n",
+			now.In(sch.Location).Format("15:04:05"), data["active"], data["reason"], data["until"])
+		return nil
 	}
 
 	if !*loop {
@@ -561,6 +668,28 @@ func cmdReconcile(args []string) int {
 		}
 		time.Sleep(*interval)
 	}
+}
+
+// reconcile writes the desired state once. It writes nothing unless it has read
+// the param first: without it a break-glass lift is invisible, and the schedule
+// would overwrite it. The write is conditional on what was read, for the same
+// reason, so a lift that lands in between is read again instead of lost.
+func reconcile(ctx context.Context, sch *schedule.Schedule, now time.Time,
+	read func(context.Context) (*cluster.Param, error),
+	write func(context.Context, map[string]string, string) error) error {
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		var param *cluster.Param
+		param, err = read(ctx)
+		if err != nil {
+			return fmt.Errorf("param not read, nothing written: %w", err)
+		}
+		err = write(ctx, clock.Desired(sch, now, param.Data), param.ResourceVersion)
+		if !cluster.IsConflict(err) {
+			return err
+		}
+	}
+	return err
 }
 
 // ---------- helpers ----------
@@ -578,30 +707,27 @@ func parseAt(s string, loc *time.Location) (time.Time, error) {
 	if len(parts) == 2 {
 		days := map[string]time.Weekday{"sun": 0, "mon": 1, "tue": 2, "wed": 3, "thu": 4, "fri": 5, "sat": 6}
 		if wd, ok := days[strings.ToLower(parts[0])]; ok {
-			var hh, mm int
-			if _, err := fmt.Sscanf(parts[1], "%d:%d", &hh, &mm); err == nil {
+			if hm, err := time.Parse("15:04", parts[1]); err == nil {
 				now := time.Now().In(loc)
-				day := time.Date(now.Year(), now.Month(), now.Day(), hh, mm, 0, 0, loc)
 				for i := 0; i < 8; i++ {
+					day := time.Date(now.Year(), now.Month(), now.Day()+i, hm.Hour(), hm.Minute(), 0, 0, loc)
 					if day.Weekday() == wd && day.After(now) {
 						return day, nil
 					}
-					day = day.AddDate(0, 0, 1)
 				}
 			}
 		}
 	}
 	// "HH:MM" today (used by --until).
-	var hh, mm int
-	if _, err := fmt.Sscanf(s, "%d:%d", &hh, &mm); err == nil {
+	if hm, err := time.Parse("15:04", s); err == nil {
 		now := time.Now().In(loc)
-		t := time.Date(now.Year(), now.Month(), now.Day(), hh, mm, 0, 0, loc)
+		t := time.Date(now.Year(), now.Month(), now.Day(), hm.Hour(), hm.Minute(), 0, 0, loc)
 		if !t.After(now) {
-			t = t.AddDate(0, 0, 1)
+			t = time.Date(now.Year(), now.Month(), now.Day()+1, hm.Hour(), hm.Minute(), 0, 0, loc)
 		}
 		return t, nil
 	}
-	return time.Time{}, fmt.Errorf("could not parse time %q (try \"Fri 18:00\", \"2006-01-02 15:04\", or RFC3339)", s)
+	return time.Time{}, fmt.Errorf("could not parse time %q (try \"18:00\", \"Fri 18:00\", \"2006-01-02 15:04\", or RFC3339; 24-hour clock)", s)
 }
 
 func splitCSV(s string) []string {

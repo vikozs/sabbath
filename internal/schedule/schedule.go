@@ -41,14 +41,11 @@ func (c clock) weekMinute() int { return int(c.day)*1440 + c.min }
 
 func parseHHMM(s string) (int, error) {
 	s = strings.TrimSpace(s)
-	var h, m int
-	if _, err := fmt.Sscanf(s, "%d:%d", &h, &m); err != nil {
-		return 0, fmt.Errorf("invalid time %q (use HH:MM)", s)
+	t, err := time.Parse("15:04", s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid time %q (use HH:MM, 24-hour)", s)
 	}
-	if h < 0 || h > 23 || m < 0 || m > 59 {
-		return 0, fmt.Errorf("time %q out of range", s)
-	}
-	return h*60 + m, nil
+	return t.Hour()*60 + t.Minute(), nil
 }
 
 // Window is a recurring weekly freeze period.
@@ -134,8 +131,24 @@ type State struct {
 }
 
 // At reports the freeze state at instant t. t is converted into the schedule's
-// timezone first, so DST is applied by the standard library.
+// timezone first, so DST is applied by the standard library. Until is the moment
+// the freeze really ends: when another window or blackout is active at the end of
+// the first one, it is followed to its own end.
 func (s *Schedule) At(t time.Time) State {
+	st := s.at(t)
+	// Bounded, because windows can cover the whole week and never end.
+	for i := 0; st.Active && i < 2*(len(s.Windows)+len(s.Blackouts)); i++ {
+		next := s.at(st.Until)
+		if !next.Active {
+			break
+		}
+		st.Until = next.Until
+	}
+	return st
+}
+
+// at is At without following overlapping periods.
+func (s *Schedule) at(t time.Time) State {
 	lt := t.In(s.Location)
 
 	// One-off blackouts win and report their own end.
@@ -155,18 +168,19 @@ func (s *Schedule) At(t time.Time) State {
 }
 
 // windowEndAfter returns the next wall-clock instant at which window w ends,
-// at or after lt. Computed by walking minute-of-week to the End coordinate,
-// which keeps it DST-correct because we build the result from calendar fields.
+// after lt.
 func (s *Schedule) windowEndAfter(lt time.Time, w Window) time.Time {
-	// Start from midnight Sunday of lt's week, then add the end coordinate.
-	daysFromSunday := int(lt.Weekday())
-	sundayMidnight := time.Date(lt.Year(), lt.Month(), lt.Day()-daysFromSunday, 0, 0, 0, 0, s.Location)
-	end := sundayMidnight.
-		AddDate(0, 0, int(w.End.day)).
-		Add(time.Duration(w.End.min) * time.Minute)
+	// time.Date with calendar fields, not a duration added to midnight: on the day
+	// the clocks change those two differ by an hour.
+	endIn := func(week int) time.Time {
+		return time.Date(lt.Year(), lt.Month(),
+			lt.Day()-int(lt.Weekday())+int(w.End.day)+7*week,
+			w.End.min/60, w.End.min%60, 0, 0, s.Location)
+	}
+	end := endIn(0)
 	// If the end we computed is not after lt, it is next week's occurrence.
 	if !end.After(lt) {
-		end = end.AddDate(0, 0, 7)
+		end = endIn(1)
 	}
 	return end
 }

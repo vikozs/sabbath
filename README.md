@@ -19,12 +19,16 @@ fail. You would be paging yourself within minutes.
 
 sabbath therefore freezes **human-initiated changes to workload and config
 resources** and, by default, **exempts everything that is not a human**: all
-service accounts, all nodes, plus a break-glass group and cluster-admins. That one
-default is what keeps your controllers, operators, ESO, cert-manager and kubelet
+service accounts, all nodes, the control-plane components, plus a break-glass
+group and the built-in admin groups (`system:masters`, and `system:cluster-admins`
+on OpenShift). A user who is cluster-admin only through a ClusterRoleBinding is in
+neither group: add them to the break-glass group, or list them in `exemptUsers`.
+That one default is what keeps your controllers, operators, ESO, cert-manager and kubelet
 working straight through the freeze. Two more safety rules follow from it:
 
 - It only ever gates an allowlist of resource types, never `*`, and never
-  `/status`, Leases or Events.
+  `/status`, Leases or Events. `kubectl scale` by hand is gated; the autoscaler is
+  a service account and is not.
 - It ships in **warn mode**. Run it for a few Fridays and read what it *would*
   have blocked before you switch to enforce.
 
@@ -71,6 +75,17 @@ sabbath install --mode warn
 sabbath install --mode enforce
 ```
 
+Installing again is how you change mode, backend or schedule. It keeps the live
+freeze state, and removes what the previous mode or backend left behind, so
+`--mode off` really stops enforcing.
+
+`sabbath uninstall` removes the objects of both backends and keeps the namespace,
+which may have existed before. Add `--delete-namespace` to delete it with
+everything in it.
+
+A release installs the controller image of its own version; override it with
+`--image`.
+
 Create the break-glass group (OpenShift example):
 
 ```bash
@@ -90,6 +105,7 @@ sabbath simulate --at "Fri 18:00" --user alice --op UPDATE --resource deployment
 sabbath simulate --at "Fri 18:00" --user system:serviceaccount:argocd:argocd-application-controller ...
 
 # Break-glass during an incident (the clock will not re-freeze before --until):
+# HH:MM is in the timezone sabbath was installed with, 24-hour clock.
 sabbath lift --reason INC-4242 --until 22:00
 sabbath resume                  # cancel the lift; the schedule takes over again
 ```
@@ -110,6 +126,8 @@ Routes, CRDs). Notable choices:
 - **Timezone / windows:** `--timezone Europe/Ljubljana`,
   `--window weekend:fri:16:00:mon:06:00` (repeatable).
 - **Exempt a namespace** from the freeze with the label `sabbath.io/exempt=true`.
+  Namespace objects are gated themselves, so during a freeze the label cannot be
+  added (nor a namespace deleted) by someone who is not exempt.
 
 (Config files are JSON in this version; YAML support is a planned follow-up,
 since the usual YAML libraries are not vendored to keep the binary dependency-free.)
@@ -118,15 +136,18 @@ since the usual YAML libraries are not vendored to keep the binary dependency-fr
 
 sabbath has two enforcement backends, chosen with `--backend`:
 
-- **`vap` (default)** — a `ValidatingAdmissionPolicy`. GA in Kubernetes 1.30
-  (OpenShift 4.17+), beta in 1.28/1.29. No webhook pod in the mutating path, so it
+- **`vap` (default)**: a `ValidatingAdmissionPolicy`. Needs Kubernetes 1.30 or
+  newer (OpenShift 4.17+), where the `v1` API exists; use `webhook` on 1.28/1.29.
+  No webhook pod in the mutating path, so it
   cannot become a cluster-availability dependency. Prefer this wherever the version
   allows it.
-- **`webhook`** — a validating admission webhook, for clusters older than the VAP
+- **`webhook`**: a validating admission webhook, for clusters older than the VAP
   GA. It reuses the exact same decision logic, so the freeze semantics are
   identical. Because a webhook *is* in the request path, sabbath renders it with
   two replicas and `failurePolicy: Ignore`, so a webhook outage fails open (never
-  blocks changes) rather than bricking writes.
+  blocks changes) rather than bricking writes. Pods are ready only once they have
+  read the freeze flag, reload a renewed certificate by themselves, and log every
+  request that is (or in warn mode would be) denied.
 
 ```bash
 # Older cluster: install the webhook backend (cert-manager provides the TLS).

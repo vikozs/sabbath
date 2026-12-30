@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -27,7 +29,7 @@ func TestInClusterPatchRequestShape(t *testing.T) {
 
 	c := &InCluster{BaseURL: srv.URL, Token: "tok123"}
 	err := c.PatchConfigMapData(context.Background(), "sabbath-system", "sabbath-freeze",
-		map[string]string{"active": "true", "until": "2026-08-17 06:00"})
+		map[string]string{"active": "true", "until": "2026-08-17 06:00"}, "")
 	if err != nil {
 		t.Fatalf("patch: %v", err)
 	}
@@ -56,7 +58,39 @@ func TestInClusterPatchSurfacesError(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := &InCluster{BaseURL: srv.URL, Token: "x"}
-	if err := c.PatchConfigMapData(context.Background(), "ns", "n", map[string]string{"active": "true"}); err == nil {
+	if err := c.PatchConfigMapData(context.Background(), "ns", "n", map[string]string{"active": "true"}, ""); err == nil {
 		t.Error("expected error on 403")
+	}
+}
+
+func TestInClusterReadsTheTokenEveryTime(t *testing.T) {
+	var auth []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth = append(auth, r.Header.Get("Authorization"))
+		w.Write([]byte(`{"metadata":{"resourceVersion":"42"},"data":{"active":"true"}}`))
+	}))
+	defer srv.Close()
+	file := filepath.Join(t.TempDir(), "token")
+	c := &InCluster{BaseURL: srv.URL, TokenFile: file}
+	for _, tok := range []string{"old", "new"} {
+		if err := os.WriteFile(file, []byte(tok+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		p, err := c.GetParam(context.Background(), "ns", "n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.ResourceVersion != "42" || p.Data["active"] != "true" {
+			t.Errorf("got %+v", p)
+		}
+	}
+	if len(auth) != 2 || auth[0] != "Bearer old" || auth[1] != "Bearer new" {
+		t.Errorf("a rotated token must be used, got %v", auth)
+	}
+}
+
+func TestPatchIsConditional(t *testing.T) {
+	if got := string(patchBody(map[string]string{"a": "b"}, "7")); got != `{"data":{"a":"b"},"metadata":{"resourceVersion":"7"}}` {
+		t.Errorf("got %s", got)
 	}
 }

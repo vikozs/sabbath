@@ -102,3 +102,31 @@ func TestUngatedResourceAllowed(t *testing.T) {
 		t.Error("resource outside the gated set must be allowed")
 	}
 }
+
+func TestScaleNamespacesAndSystemComponents(t *testing.T) {
+	c := Config{
+		GatedResources: []GatedResource{
+			{"apps", "deployments"}, {"apps", "deployments/scale"}, {"", "namespaces"},
+		},
+		ExemptNamespaces:       []string{"kube-system"},
+		ExemptSystemComponents: true,
+	}
+	req := func(user, group, res, sub, ns string) Request {
+		return Request{Operation: "UPDATE", Username: user, Group: group, Resource: res, Subresource: sub, Namespace: ns}
+	}
+	for _, tc := range []struct {
+		name string
+		r    Request
+		want bool
+	}{
+		{"scale by hand", req("alice", "apps", "deployments", "scale", "web"), true},
+		{"status", req("alice", "apps", "deployments", "status", "web"), false},
+		{"namespace object", req("alice", "", "namespaces", "", "web"), true},
+		{"exempt namespace", req("alice", "apps", "deployments", "", "kube-system"), false},
+		{"controller manager", req("system:kube-controller-manager", "apps", "deployments", "", "web"), false},
+	} {
+		if d := Decide(c, true, tc.r); d.Blocked != tc.want {
+			t.Errorf("%s: blocked=%v (%s), want %v", tc.name, d.Blocked, d.Reason, tc.want)
+		}
+	}
+}
