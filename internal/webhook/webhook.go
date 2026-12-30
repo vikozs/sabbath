@@ -12,6 +12,7 @@ package webhook
 import (
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 
 	"github.com/vikozs/sabbath/internal/policy"
@@ -28,6 +29,11 @@ type StateProvider interface {
 type StaticState bool
 
 func (s StaticState) Active() bool { return bool(s) }
+
+// maxBody bounds an AdmissionReview. An UPDATE carries the object twice, and a
+// request we refuse to read is one the API server lets through (failurePolicy
+// Ignore), so this is generous.
+const maxBody = 16 << 20
 
 // Handler validates AdmissionReview requests.
 type Handler struct {
@@ -48,6 +54,7 @@ type admissionRequest struct {
 	UID         string   `json:"uid"`
 	Operation   string   `json:"operation"`
 	Namespace   string   `json:"namespace"`
+	Name        string   `json:"name"`
 	SubResource string   `json:"subResource"`
 	UserInfo    userInfo `json:"userInfo"`
 	Resource    gvr      `json:"resource"`
@@ -69,6 +76,8 @@ type admissionResponse struct {
 	Allowed  bool     `json:"allowed"`
 	Status   *status  `json:"status,omitempty"`
 	Warnings []string `json:"warnings,omitempty"`
+	// The API server records these in its audit log, prefixed with the webhook name.
+	AuditAnnotations map[string]string `json:"auditAnnotations,omitempty"`
 }
 
 type status struct {
@@ -92,6 +101,8 @@ func (h *Handler) decide(req *admissionRequest) (allowed bool, warnings []string
 	if !d.Blocked {
 		return true, nil, ""
 	}
+	log.Printf("freeze: mode=%s user=%q op=%s resource=%s.%s/%s ns=%q name=%q",
+		h.Mode, pr.Username, pr.Operation, pr.Resource, pr.Group, pr.Subresource, pr.Namespace, req.Name)
 	message := "sabbath: change freeze active. This change is gated; use the break-glass group or run: sabbath lift --reason <ID>."
 	if h.Mode == "enforce" {
 		return false, nil, message
@@ -102,6 +113,10 @@ func (h *Handler) decide(req *admissionRequest) (allowed bool, warnings []string
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/healthz" {
+		if s, ok := h.State.(interface{ Ready() bool }); ok && !s.Ready() {
+			http.Error(w, "the freeze flag has not been read yet", http.StatusServiceUnavailable)
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 		io.WriteString(w, "ok")
 		return
@@ -110,9 +125,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "expected POST", http.StatusMethodNotAllowed)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 3<<20))
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
 	if err != nil {
+		log.Printf("cannot read an AdmissionReview, the API server will allow the request: %v", err)
 		http.Error(w, "read body", http.StatusBadRequest)
+		return
+	}
+	if len(body) > maxBody {
+		log.Printf("AdmissionReview larger than %d bytes, the API server will allow the request", maxBody)
+		http.Error(w, "AdmissionReview too large", http.StatusRequestEntityTooLarge)
 		return
 	}
 	var in admissionReview
@@ -130,6 +151,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Allowed:  allowed,
 			Warnings: warnings,
 		},
+	}
+	if !allowed {
+		resp.Response.AuditAnnotations = map[string]string{"freeze": "denied"}
+	} else if len(warnings) > 0 {
+		resp.Response.AuditAnnotations = map[string]string{"freeze": "would-deny"}
 	}
 	if !allowed {
 		resp.Response.Status = &status{Code: http.StatusForbidden, Message: msg}

@@ -61,7 +61,8 @@ kos:
       - linux/arm64
     tags:
       - "{{ .Version }}"
-      - latest
+      # Not for prereleases: installations made with "latest" would pull them.
+      - "{{ if not .Prerelease }}latest{{ end }}"
     bare: true
     preserve_import_paths: false
     sbom: none

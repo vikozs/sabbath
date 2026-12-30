@@ -12,6 +12,9 @@ import (
 
 // Desired returns the param data map the loop should write, given the schedule,
 // the current instant, and the current param data (as read from the cluster).
+//
+// The schedule's timezone is written along, so that `sabbath lift --until HH:MM`
+// can read a time the way this installation does.
 func Desired(sch *schedule.Schedule, now time.Time, current map[string]string) map[string]string {
 	// Honour an active break-glass override.
 	if current["override"] == "off" {
@@ -23,6 +26,7 @@ func Desired(sch *schedule.Schedule, now time.Time, current map[string]string) m
 				"until":         current["until"],
 				"override":      "off",
 				"overrideUntil": current["overrideUntil"],
+				"timezone":      sch.Location.String(),
 			}
 		}
 		// Override expired: fall through to schedule and clear it.
@@ -33,6 +37,7 @@ func Desired(sch *schedule.Schedule, now time.Time, current map[string]string) m
 		"active":        boolStr(st.Active),
 		"override":      "",
 		"overrideUntil": "",
+		"timezone":      sch.Location.String(),
 	}
 	if st.Active {
 		data["reason"] = st.Reason

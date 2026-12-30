@@ -175,3 +175,54 @@ func TestZeroLengthWindowRejected(t *testing.T) {
 		t.Error("zero-length window should be rejected")
 	}
 }
+
+func untilOf(t *testing.T, at string, windows ...[4]string) string {
+	t.Helper()
+	var ws []Window
+	for _, w := range windows {
+		win, err := NewWindow("w", w[0], w[1], w[2], w[3])
+		if err != nil {
+			t.Fatal(err)
+		}
+		ws = append(ws, win)
+	}
+	s, err := Load("Europe/Ljubljana", ws, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now, err := time.ParseInLocation("2006-01-02 15:04", at, s.Location)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := s.At(now)
+	if !st.Active {
+		t.Fatalf("not active at %s", at)
+	}
+	return st.Until.Format("2006-01-02 15:04")
+}
+
+func TestUntilOnTheDayTheClocksChange(t *testing.T) {
+	w := [4]string{"fri", "16:00", "sun", "06:00"}
+	if got := untilOf(t, "2026-03-29 01:30", w); got != "2026-03-29 06:00" {
+		t.Errorf("spring: %s", got)
+	}
+	if got := untilOf(t, "2026-10-25 05:30", w); got != "2026-10-25 06:00" {
+		t.Errorf("autumn: %s", got)
+	}
+}
+
+func TestUntilFollowsOverlappingWindows(t *testing.T) {
+	got := untilOf(t, "2026-08-16 12:00",
+		[4]string{"fri", "16:00", "mon", "06:00"}, [4]string{"mon", "05:00", "mon", "12:00"})
+	if got != "2026-08-17 12:00" {
+		t.Errorf("got %s, want the end of the second window", got)
+	}
+}
+
+func TestTimesAreStrict(t *testing.T) {
+	for _, s := range []string{"4:00pm", "24:00", "16"} {
+		if _, err := NewWindow("w", "fri", s, "mon", "06:00"); err == nil {
+			t.Errorf("%q must be rejected", s)
+		}
+	}
+}

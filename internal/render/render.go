@@ -9,19 +9,41 @@
 package render
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
 
 	"github.com/vikozs/sabbath/internal/config"
+	"github.com/vikozs/sabbath/internal/policy"
 )
+
+// isNamespaces reports whether r is the core Namespace resource. It is gated by
+// a rule of its own, without the exempt-label selector: for an UPDATE the API
+// server looks at the new labels, so a selector would let the request that adds
+// the label exempt itself.
+func isNamespaces(r config.ResourceSpec) bool {
+	return r.Group == "" && r.Resource == "namespaces"
+}
+
+// split separates the gated resources into the regular ones and Namespaces.
+func split(cfg config.Config) (regular []config.ResourceSpec, namespaces bool) {
+	for _, r := range cfg.GatedResources {
+		if isNamespaces(r) {
+			namespaces = true
+			continue
+		}
+		regular = append(regular, r)
+	}
+	return regular, namespaces
+}
 
 // grouped returns gated resources grouped by apiGroup (each sorted) for stable
 // resourceRules output.
-func grouped(cfg config.Config) [][2]any {
+func grouped(specs []config.ResourceSpec) [][2]any {
 	byGroup := map[string][]string{}
-	for _, r := range cfg.GatedResources {
+	for _, r := range specs {
 		byGroup[r.Group] = append(byGroup[r.Group], r.Resource)
 	}
 	groups := make([]string, 0, len(byGroup))
@@ -38,10 +60,36 @@ func grouped(cfg config.Config) [][2]any {
 	return out
 }
 
+// celString quotes s as a CEL string literal, so a name such as CORP\alice or
+// o'brien-team means the same in the policy as in the configuration.
+func celString(s string) string {
+	var b strings.Builder
+	b.WriteByte('\'')
+	for _, r := range s {
+		switch {
+		case r == '\\' || r == '\'':
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		case r < 0x20 || r == 0x7f:
+			fmt.Fprintf(&b, "\\u%04x", r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('\'')
+	return b.String()
+}
+
+// yamlString quotes s as a YAML double-quoted scalar (a JSON string is one).
+func yamlString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
 func celList(items []string) string {
 	q := make([]string, len(items))
 	for i, s := range items {
-		q[i] = "'" + s + "'"
+		q[i] = celString(s)
 	}
 	return "[" + strings.Join(q, ", ") + "]"
 }
@@ -49,7 +97,7 @@ func celList(items []string) string {
 func quotedList(items []string) string {
 	q := make([]string, len(items))
 	for i, s := range items {
-		q[i] = "\"" + s + "\""
+		q[i] = yamlString(s)
 	}
 	return "[" + strings.Join(q, ", ") + "]"
 }
@@ -60,43 +108,75 @@ func quotedList(items []string) string {
 func subjectNotExemptExpr(cfg config.Config) string {
 	var terms []string
 	for _, u := range cfg.ExemptUsers {
-		terms = append(terms, fmt.Sprintf("request.userInfo.username == '%s'", u))
+		terms = append(terms, "request.userInfo.username == "+celString(u))
 	}
 	for _, g := range cfg.ExemptGroups {
-		terms = append(terms, fmt.Sprintf("'%s' in request.userInfo.groups", g))
+		terms = append(terms, celString(g)+" in request.userInfo.groups")
 	}
 	if cfg.ExemptAllServiceAccounts {
-		if len(cfg.GatedServiceAccounts) > 0 {
-			terms = append(terms, fmt.Sprintf(
-				"(request.userInfo.username.startsWith('system:serviceaccount:') && !(request.userInfo.username in %s))",
-				celList(cfg.GatedServiceAccounts)))
-		} else {
-			terms = append(terms, "request.userInfo.username.startsWith('system:serviceaccount:')")
-		}
+		terms = append(terms, "request.userInfo.username.startsWith('system:serviceaccount:')")
 	}
 	if cfg.ExemptNodes {
 		terms = append(terms,
 			"request.userInfo.username.startsWith('system:node:')",
 			"'system:nodes' in request.userInfo.groups")
 	}
+	if cfg.ExemptSystemComponents {
+		terms = append(terms, "request.userInfo.username in "+celList(policy.SystemComponentUsers))
+	}
 	if len(terms) == 0 {
 		return "true"
 	}
-	return "!(" + strings.Join(terms, " || ") + ")"
+	notExempt := "!(" + strings.Join(terms, " || ") + ")"
+	// An explicitly gated service account wins over every exemption, as in
+	// policy.Decide.
+	if len(cfg.GatedServiceAccounts) > 0 {
+		return "request.userInfo.username in " + celList(cfg.GatedServiceAccounts) + " || " + notExempt
+	}
+	return notExempt
 }
 
-// Policy renders the ValidatingAdmissionPolicy.
-func Policy(cfg config.Config) string {
-	var rules strings.Builder
-	for _, g := range grouped(cfg) {
-		group := g[0].(string)
-		res := g[1].([]string)
-		fmt.Fprintf(&rules, "      - apiGroups: [%q]\n", group)
-		rules.WriteString("        apiVersions: [\"*\"]\n")
-		rules.WriteString("        operations: [\"CREATE\", \"UPDATE\", \"DELETE\"]\n")
-		fmt.Fprintf(&rules, "        resources: %s\n", celList(res))
+// selectorYAML renders the namespaceSelector (indented by indent spaces), or ""
+// when it would select everything: Kubernetes rejects an empty values list.
+func selectorYAML(cfg config.Config, honourLabel bool, indent string) string {
+	var b strings.Builder
+	if len(cfg.ExemptNamespaces) > 0 {
+		fmt.Fprintf(&b, "%s    - key: kubernetes.io/metadata.name\n", indent)
+		fmt.Fprintf(&b, "%s      operator: NotIn\n", indent)
+		fmt.Fprintf(&b, "%s      values: %s\n", indent, quotedList(cfg.ExemptNamespaces))
 	}
+	if honourLabel {
+		fmt.Fprintf(&b, "%s    - key: sabbath.io/exempt\n", indent)
+		fmt.Fprintf(&b, "%s      operator: NotIn\n", indent)
+		fmt.Fprintf(&b, "%s      values: [\"true\"]\n", indent)
+	}
+	if b.Len() == 0 {
+		return ""
+	}
+	return indent + "namespaceSelector:\n" + indent + "  matchExpressions:\n" + b.String()
+}
 
+// namespacesSpec is the rule for Namespace objects themselves.
+var namespacesSpec = []config.ResourceSpec{{Group: "", Resource: "namespaces"}}
+
+// NamespacesPolicyName is the name of the second policy, for Namespace objects.
+func NamespacesPolicyName(cfg config.Config) string { return cfg.PolicyName + "-namespaces" }
+
+// Policy renders the ValidatingAdmissionPolicy, and a second one for Namespace
+// objects when those are gated (see isNamespaces).
+func Policy(cfg config.Config) string {
+	regular, namespaces := split(cfg)
+	var parts []string
+	if len(regular) > 0 {
+		parts = append(parts, policyYAML(cfg, cfg.PolicyName, regular, true))
+	}
+	if namespaces {
+		parts = append(parts, policyYAML(cfg, NamespacesPolicyName(cfg), namespacesSpec, false))
+	}
+	return strings.Join(parts, "---\n")
+}
+
+func policyYAML(cfg config.Config, name string, specs []config.ResourceSpec, honourLabel bool) string {
 	freezeActive := "has(params.data) && 'active' in params.data && params.data['active'] == 'true'"
 	notExempt := subjectNotExemptExpr(cfg)
 	msg := "'sabbath: change freeze active (' + " +
@@ -118,15 +198,7 @@ spec:
     kind: ConfigMap
   matchConstraints:
     matchPolicy: Equivalent
-    namespaceSelector:
-      matchExpressions:
-        - key: kubernetes.io/metadata.name
-          operator: NotIn
-          values: %s
-        - key: sabbath.io/exempt
-          operator: NotIn
-          values: ["true"]
-    resourceRules:
+%s    resourceRules:
 %s  matchConditions:
     - name: freeze-active
       expression: >-
@@ -140,9 +212,9 @@ spec:
       messageExpression: >-
         %s
 `,
-		cfg.PolicyName,
-		quotedList(cfg.ExemptNamespaces),
-		rules.String(),
+		name,
+		selectorYAML(cfg, honourLabel, "    "),
+		resourceRulesYAML(specs, "      "),
 		freezeActive,
 		notExempt,
 		msg,
@@ -161,6 +233,18 @@ func Binding(cfg config.Config) string {
 	default:
 		return ""
 	}
+	regular, namespaces := split(cfg)
+	var parts []string
+	if len(regular) > 0 {
+		parts = append(parts, bindingYAML(cfg, cfg.PolicyName, actions))
+	}
+	if namespaces {
+		parts = append(parts, bindingYAML(cfg, NamespacesPolicyName(cfg), actions))
+	}
+	return strings.Join(parts, "---\n")
+}
+
+func bindingYAML(cfg config.Config, name, actions string) string {
 	return fmt.Sprintf(`apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
@@ -174,11 +258,12 @@ spec:
     name: %s
     namespace: %s
     parameterNotFoundAction: Allow
-`, cfg.PolicyName, cfg.PolicyName, actions, cfg.ParamName, cfg.Namespace)
+`, name, name, actions, cfg.ParamName, cfg.Namespace)
 }
 
 // Param renders the ConfigMap the clock writes and the policy reads. Rendered
-// active:false so applying the manifests never freezes on install.
+// active:false so applying the manifests never freezes on install. An existing
+// param is left alone by `sabbath install`, or a reinstall would end a freeze.
 func Param(cfg config.Config) string {
 	return fmt.Sprintf(`apiVersion: v1
 kind: ConfigMap
@@ -191,7 +276,8 @@ data:
   active: "false"
   reason: "scheduled window"
   until: ""
-`, cfg.ParamName, cfg.Namespace)
+  timezone: %s
+`, cfg.ParamName, cfg.Namespace, yamlString(cfg.Timezone))
 }
 
 // Namespace renders the holding namespace (itself exempt from the freeze).
@@ -211,8 +297,8 @@ metadata:
 func Clock(cfg config.Config) string {
 	var windowArgs strings.Builder
 	for _, w := range cfg.Windows {
-		fmt.Fprintf(&windowArgs, "            - --window=%s:%s:%s:%s:%s\n",
-			w.Name, w.StartDay, w.StartTime, w.EndDay, w.EndTime)
+		fmt.Fprintf(&windowArgs, "            - %s\n", yamlString(fmt.Sprintf("--window=%s:%s:%s:%s:%s",
+			w.Name, w.StartDay, w.StartTime, w.EndDay, w.EndTime)))
 	}
 	return fmt.Sprintf(`apiVersion: v1
 kind: ServiceAccount
@@ -302,26 +388,31 @@ spec:
 
 // resourceRulesYAML renders the shared resourceRules block (used by both the VAP
 // and the webhook), indented to `indent` spaces for the list items.
-func resourceRulesYAML(cfg config.Config, indent string) string {
+func resourceRulesYAML(specs []config.ResourceSpec, indent string) string {
 	var b strings.Builder
-	for _, g := range grouped(cfg) {
+	for _, g := range grouped(specs) {
 		group := g[0].(string)
 		res := g[1].([]string)
 		fmt.Fprintf(&b, "%s- apiGroups: [%q]\n", indent, group)
 		fmt.Fprintf(&b, "%s  apiVersions: [\"*\"]\n", indent)
 		fmt.Fprintf(&b, "%s  operations: [\"CREATE\", \"UPDATE\", \"DELETE\"]\n", indent)
-		fmt.Fprintf(&b, "%s  resources: %s\n", indent, celList(res))
+		fmt.Fprintf(&b, "%s  resources: %s\n", indent, quotedList(res))
 	}
 	return b.String()
+}
+
+// webhookConfigJSON is the content of config.json. Trimmed: the webhook only
+// needs policy inputs + mode.
+func webhookConfigJSON(cfg config.Config) string {
+	trimmed := cfg
+	trimmed.Image = ""
+	b, _ := json.MarshalIndent(trimmed, "    ", "  ")
+	return string(b)
 }
 
 // ConfigMapJSON renders the sabbath-config ConfigMap the webhook mounts, holding
 // the policy config (exemptions, gated resources, mode) as JSON.
 func ConfigMapJSON(cfg config.Config) string {
-	// Marshal a trimmed copy: the webhook only needs policy inputs + mode.
-	trimmed := cfg
-	trimmed.Image = ""
-	b, _ := json.MarshalIndent(trimmed, "    ", "  ")
 	return fmt.Sprintf(`apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -332,7 +423,7 @@ metadata:
 data:
   config.json: |
     %s
-`, cfg.Namespace, string(b))
+`, cfg.Namespace, webhookConfigJSON(cfg))
 }
 
 // WebhookCert renders a cert-manager self-signed Issuer + Certificate that
@@ -377,9 +468,6 @@ func Webhook(cfg config.Config) string {
 	if cfg.WebhookCertManager {
 		caInject = fmt.Sprintf("\n  annotations:\n    cert-manager.io/inject-ca-from: %s/sabbath-webhook-cert", cfg.Namespace)
 	}
-	var actions string // webhook honours mode inside the handler; config drives it.
-	_ = actions
-
 	sa := fmt.Sprintf(`apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -435,6 +523,10 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: sabbath-webhook
+      annotations:
+        # The webhook reads its config at start: a changed mode or exemption has
+        # to roll the pods.
+        sabbath.io/config-checksum: "%[4]x"
     spec:
       serviceAccountName: sabbath-webhook
       securityContext:
@@ -500,7 +592,7 @@ spec:
   ports:
     - port: 443
       targetPort: 8443
-`, cfg.Namespace, cfg.ParamName, cfg.Image)
+`, cfg.Namespace, cfg.ParamName, cfg.Image, sha256.Sum256([]byte(webhookConfigJSON(cfg))))
 
 	whc := fmt.Sprintf(`apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingWebhookConfiguration
@@ -509,28 +601,7 @@ metadata:
   labels:
     app.kubernetes.io/managed-by: sabbath%[2]s
 webhooks:
-  - name: freeze.sabbath.io
-    admissionReviewVersions: ["v1"]
-    sideEffects: None
-    failurePolicy: Ignore
-    timeoutSeconds: 5
-    matchPolicy: Equivalent
-    namespaceSelector:
-      matchExpressions:
-        - key: kubernetes.io/metadata.name
-          operator: NotIn
-          values: %[3]s
-        - key: sabbath.io/exempt
-          operator: NotIn
-          values: ["true"]
-    rules:
-%[4]s    clientConfig:
-      service:
-        name: sabbath-webhook
-        namespace: %[5]s
-        path: /validate
-        port: 443
-`, cfg.PolicyName, caInject, quotedList(cfg.ExemptNamespaces), resourceRulesYAML(cfg, "      "), cfg.Namespace)
+%[3]s`, cfg.PolicyName, caInject, webhookEntries(cfg))
 
 	parts := []string{sa, dep}
 	if cfg.WebhookCertManager {
@@ -540,17 +611,142 @@ webhooks:
 	return strings.Join(parts, "---\n")
 }
 
+// webhookEntries renders the webhooks list: the regular resources, and Namespace
+// objects separately (see isNamespaces).
+func webhookEntries(cfg config.Config) string {
+	entry := func(name string, specs []config.ResourceSpec, honourLabel bool) string {
+		return fmt.Sprintf(`  - name: %s
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Ignore
+    timeoutSeconds: 5
+    matchPolicy: Equivalent
+%s    rules:
+%s    clientConfig:
+      service:
+        name: sabbath-webhook
+        namespace: %s
+        path: /validate
+        port: 443
+`, name, selectorYAML(cfg, honourLabel, "    "), resourceRulesYAML(specs, "      "), cfg.Namespace)
+	}
+	regular, namespaces := split(cfg)
+	out := ""
+	if len(regular) > 0 {
+		out += entry("freeze.sabbath.io", regular, true)
+	}
+	if namespaces {
+		out += entry("namespaces.freeze.sabbath.io", namespacesSpec, false)
+	}
+	return out
+}
+
+// Object names one kind of object sabbath creates, for deletion.
+type Object struct {
+	Type      string // plural resource, with its API group
+	Namespace string // "" for cluster-scoped
+	Names     []string
+}
+
+func enforcingVAP(cfg config.Config) []Object {
+	return []Object{{Type: "validatingadmissionpolicybindings.admissionregistration.k8s.io",
+		Names: []string{cfg.PolicyName + "-binding", NamespacesPolicyName(cfg) + "-binding"}}}
+}
+
+func policiesVAP(cfg config.Config) []Object {
+	return []Object{{Type: "validatingadmissionpolicies.admissionregistration.k8s.io",
+		Names: []string{cfg.PolicyName, NamespacesPolicyName(cfg)}}}
+}
+
+func webhookObjects(cfg config.Config) []Object {
+	ns := cfg.Namespace
+	return []Object{
+		// First, so the API server stops calling a service that is going away.
+		{Type: "validatingwebhookconfigurations.admissionregistration.k8s.io", Names: []string{cfg.PolicyName}},
+		{Type: "deployments.apps", Namespace: ns, Names: []string{"sabbath-webhook"}},
+		{Type: "services", Namespace: ns, Names: []string{"sabbath-webhook"}},
+		{Type: "rolebindings.rbac.authorization.k8s.io", Namespace: ns, Names: []string{"sabbath-webhook"}},
+		{Type: "roles.rbac.authorization.k8s.io", Namespace: ns, Names: []string{"sabbath-webhook"}},
+		{Type: "serviceaccounts", Namespace: ns, Names: []string{"sabbath-webhook"}},
+		{Type: "certificates.cert-manager.io", Namespace: ns, Names: []string{"sabbath-webhook-cert"}},
+		{Type: "issuers.cert-manager.io", Namespace: ns, Names: []string{"sabbath-selfsigned"}},
+	}
+}
+
+// Stale lists the objects that must not exist after installing cfg: `kubectl
+// apply` never removes what an earlier mode or backend left behind.
+func Stale(cfg config.Config) []Object {
+	config := Object{Type: "configmaps", Namespace: cfg.Namespace, Names: []string{"sabbath-config"}}
+	if cfg.Backend == "webhook" {
+		out := append(enforcingVAP(cfg), policiesVAP(cfg)...)
+		if cfg.Mode == "off" {
+			out = append(webhookObjects(cfg), out...)
+		}
+		return out
+	}
+	out := append(webhookObjects(cfg), config)
+	if cfg.Mode == "off" {
+		return append(enforcingVAP(cfg), out...)
+	}
+	// The policy a changed gatedResources no longer renders.
+	regular, namespaces := split(cfg)
+	var gone []string
+	if len(regular) == 0 {
+		gone = append(gone, cfg.PolicyName)
+	}
+	if !namespaces {
+		gone = append(gone, NamespacesPolicyName(cfg))
+	}
+	if len(gone) > 0 {
+		bindings := make([]string, len(gone))
+		for i, n := range gone {
+			bindings[i] = n + "-binding"
+		}
+		out = append([]Object{
+			{Type: "validatingadmissionpolicybindings.admissionregistration.k8s.io", Names: bindings},
+			{Type: "validatingadmissionpolicies.admissionregistration.k8s.io", Names: gone},
+		}, out...)
+	}
+	return out
+}
+
+// Owned lists everything sabbath creates, for either backend and any mode, except
+// the namespace: install may have been pointed at one that already existed, and
+// deleting it would take everything else in it along.
+func Owned(cfg config.Config) []Object {
+	ns := cfg.Namespace
+	out := append(enforcingVAP(cfg), policiesVAP(cfg)...)
+	out = append(out, webhookObjects(cfg)...)
+	return append(out,
+		Object{Type: "deployments.apps", Namespace: ns, Names: []string{"sabbath-clock"}},
+		Object{Type: "rolebindings.rbac.authorization.k8s.io", Namespace: ns, Names: []string{"sabbath-clock"}},
+		Object{Type: "roles.rbac.authorization.k8s.io", Namespace: ns, Names: []string{"sabbath-clock"}},
+		Object{Type: "serviceaccounts", Namespace: ns, Names: []string{"sabbath-clock"}},
+		Object{Type: "configmaps", Namespace: ns, Names: []string{cfg.ParamName, "sabbath-config"}},
+	)
+}
+
 // All renders the full manifest set in apply order for the chosen backend.
 // Mode "off" omits the enforcing object (policy/webhook stays uninstalled).
-func All(cfg config.Config) string {
+func All(cfg config.Config) string { return manifests(cfg, true) }
+
+// Update is All without the param, for an installation that already has one: the
+// live value belongs to the clock.
+func Update(cfg config.Config) string { return manifests(cfg, false) }
+
+func manifests(cfg config.Config, param bool) string {
+	parts := []string{Namespace(cfg)}
+	if param {
+		parts = append(parts, Param(cfg))
+	}
 	if cfg.Backend == "webhook" {
-		parts := []string{Namespace(cfg), Param(cfg), ConfigMapJSON(cfg), Clock(cfg)}
+		parts = append(parts, ConfigMapJSON(cfg), Clock(cfg))
 		if cfg.Mode != "off" {
 			parts = append(parts, Webhook(cfg))
 		}
 		return strings.Join(parts, "---\n")
 	}
-	parts := []string{Namespace(cfg), Param(cfg), Clock(cfg), Policy(cfg)}
+	parts = append(parts, Clock(cfg), Policy(cfg))
 	if b := Binding(cfg); b != "" {
 		parts = append(parts, b)
 	}

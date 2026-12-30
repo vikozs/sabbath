@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"regexp"
+	"strings"
 
 	"github.com/vikozs/sabbath/internal/policy"
 	"github.com/vikozs/sabbath/internal/schedule"
@@ -51,6 +53,7 @@ type Config struct {
 	ExemptGroups             []string `json:"exemptGroups"`
 	ExemptAllServiceAccounts bool     `json:"exemptAllServiceAccounts"`
 	ExemptNodes              bool     `json:"exemptNodes"`
+	ExemptSystemComponents   bool     `json:"exemptSystemComponents"` // kube-controller-manager, kube-scheduler, API server
 	GatedServiceAccounts     []string `json:"gatedServiceAccounts"`
 
 	// Scope
@@ -58,15 +61,19 @@ type Config struct {
 	ExemptNamespaces []string       `json:"exemptNamespaces"`
 }
 
+// DefaultImage is the controller image used when none is configured. Release
+// builds pin it to their own version (see cmd/sabbath).
+var DefaultImage = "ghcr.io/vikozs/sabbath:latest"
+
 // Defaults returns the recommended safe posture: humans gated, all service
-// accounts and nodes exempt, a break-glass group and cluster-admins exempt,
-// weekend freeze in Europe/Ljubljana, warn mode (never enforce on first install).
+// accounts, nodes and control-plane components exempt, a break-glass group and
+// the built-in admin groups exempt, weekend freeze in Europe/Ljubljana, warn mode (never enforce on first install).
 func Defaults() Config {
 	return Config{
 		Namespace:  "sabbath-system",
 		ParamName:  "sabbath-freeze",
 		PolicyName: "sabbath-freeze",
-		Image:      "ghcr.io/vikozs/sabbath:latest",
+		Image:      DefaultImage,
 		Timezone:   "Europe/Ljubljana",
 		Windows: []WindowSpec{
 			{Name: "weekend", StartDay: "fri", StartTime: "16:00", EndDay: "mon", EndTime: "06:00"},
@@ -74,9 +81,10 @@ func Defaults() Config {
 		Mode:                     "warn",
 		Backend:                  "vap",
 		WebhookCertManager:       true,
-		ExemptGroups:             []string{"sabbath-breakglass", "system:masters"},
+		ExemptGroups:             []string{"sabbath-breakglass", "system:masters", "system:cluster-admins"},
 		ExemptAllServiceAccounts: true,
 		ExemptNodes:              true,
+		ExemptSystemComponents:   true,
 		GatedServiceAccounts:     nil,
 		GatedResources:           DefaultGatedResources(),
 		ExemptNamespaces:         []string{"kube-system", "kube-node-lease", "kube-public"},
@@ -85,13 +93,19 @@ func Defaults() Config {
 
 // DefaultGatedResources is the default set of resources a human is blocked from
 // mutating during a freeze. Deliberately excludes status/leases/events, which
-// are never listed here, so controllers keep functioning.
+// are never listed here, so controllers keep functioning. The scale subresource
+// is listed because `kubectl scale` is a workload change made by hand; the
+// autoscaler is a service account and stays exempt.
 func DefaultGatedResources() []ResourceSpec {
 	return []ResourceSpec{
 		{"apps", "deployments"},
 		{"apps", "statefulsets"},
 		{"apps", "daemonsets"},
 		{"apps", "replicasets"},
+		{"apps", "deployments/scale"},
+		{"apps", "statefulsets/scale"},
+		{"apps", "replicasets/scale"},
+		{"", "namespaces"},
 		{"", "configmaps"},
 		{"", "secrets"},
 		{"", "services"},
@@ -121,11 +135,25 @@ func Load(path string) (Config, error) {
 		return cfg, err
 	}
 	// Overlay the file onto defaults: unmarshal into the already-defaulted struct.
+	// The lists of objects are cleared first: decoding into an existing slice
+	// reuses its elements, so a field missing in the file would silently take the
+	// value of the default element at the same index.
+	defWindows, defGated := cfg.Windows, cfg.GatedResources
+	cfg.Windows, cfg.GatedResources = nil, nil
 	if err := json.Unmarshal(b, &cfg); err != nil {
 		return cfg, fmt.Errorf("parse %s: %w (config files are JSON in this version)", path, err)
 	}
+	if cfg.Windows == nil {
+		cfg.Windows = defWindows
+	}
+	if cfg.GatedResources == nil {
+		cfg.GatedResources = defGated
+	}
 	return cfg, cfg.Validate()
 }
+
+// objectName is what Kubernetes accepts as the name of the objects we create.
+var objectName = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`)
 
 func (c Config) Validate() error {
 	switch c.Mode {
@@ -140,6 +168,25 @@ func (c Config) Validate() error {
 	}
 	if c.Namespace == "" || c.ParamName == "" || c.PolicyName == "" {
 		return fmt.Errorf("namespace, paramName and policyName must be set")
+	}
+	for _, n := range []string{c.Namespace, c.ParamName, c.PolicyName} {
+		if !objectName.MatchString(n) {
+			return fmt.Errorf("%q is not a valid Kubernetes object name", n)
+		}
+	}
+	if len(c.GatedResources) == 0 {
+		return fmt.Errorf("gatedResources must not be empty (use mode off to stop gating)")
+	}
+	for _, r := range c.GatedResources {
+		if r.Resource == "" {
+			return fmt.Errorf("gatedResources: an entry for group %q has no resource", r.Group)
+		}
+	}
+	for _, w := range c.Windows {
+		// The name travels to the clock inside --window=name:day:HH:MM:day:HH:MM.
+		if w.Name == "" || strings.ContainsAny(w.Name, ":\r\n\t") {
+			return fmt.Errorf("window name %q must be set and must not contain a colon or a line break", w.Name)
+		}
 	}
 	if len(c.Windows) == 0 {
 		return fmt.Errorf("at least one window is required")
@@ -172,6 +219,8 @@ func (c Config) PolicyConfig() policy.Config {
 		ExemptGroups:             c.ExemptGroups,
 		ExemptAllServiceAccounts: c.ExemptAllServiceAccounts,
 		ExemptNodes:              c.ExemptNodes,
+		ExemptSystemComponents:   c.ExemptSystemComponents,
+		ExemptNamespaces:         c.ExemptNamespaces,
 		GatedServiceAccounts:     c.GatedServiceAccounts,
 		GatedResources:           gr,
 	}

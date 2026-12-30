@@ -10,7 +10,7 @@ import "strings"
 // GatedResource is one apiGroup+resource that the freeze applies to.
 type GatedResource struct {
 	Group    string // "" for core
-	Resource string // plural, e.g. "deployments"
+	Resource string // plural, e.g. "deployments" or "deployments/scale"
 }
 
 func (g GatedResource) String() string {
@@ -18,6 +18,14 @@ func (g GatedResource) String() string {
 		return g.Resource
 	}
 	return g.Resource + "." + g.Group
+}
+
+// SystemComponentUsers are the control-plane identities that are neither service
+// accounts nor nodes. Blocking them would stop the built-in controllers.
+var SystemComponentUsers = []string{
+	"system:kube-controller-manager",
+	"system:kube-scheduler",
+	"system:apiserver",
 }
 
 // Config is the static part of the policy: everything except "is it frozen now".
@@ -28,6 +36,7 @@ type Config struct {
 	ExemptGroups             []string // e.g. "sabbath-breakglass", "system:masters"
 	ExemptAllServiceAccounts bool     // exempt every system:serviceaccount:* (default true)
 	ExemptNodes              bool     // exempt system:node:* and system:nodes (default true)
+	ExemptSystemComponents   bool     // exempt SystemComponentUsers (default true)
 	// Service accounts to block anyway, despite ExemptAllServiceAccounts
 	// (the opt-in that lets you freeze the CD controller).
 	GatedServiceAccounts []string // exact usernames, e.g. system:serviceaccount:argocd:argocd-application-controller
@@ -35,8 +44,11 @@ type Config struct {
 	// Resources in scope. Empty means "the default set" is expected to be filled
 	// by config.Defaults; the policy engine treats empty as "match nothing".
 	GatedResources []GatedResource
-	// Subresources are never gated (status, scale-through-status, etc. stay live).
-	// We only ever match base resources, so this is enforced structurally.
+	// Subresources are gated only when listed by name ("deployments/scale"), so
+	// status and the rest stay live.
+
+	// Namespaces whose contents are never gated.
+	ExemptNamespaces []string
 }
 
 // Request is the subset of an AdmissionRequest the decision needs.
@@ -60,8 +72,8 @@ var mutatingOps = map[string]bool{"CREATE": true, "UPDATE": true, "DELETE": true
 
 // Decide returns whether the request is blocked. frozen is the current schedule
 // state. The logic here is deliberately identical in structure to the rendered
-// CEL matchConditions: freeze active AND mutating op on a gated base resource
-// AND subject not exempt.
+// CEL matchConditions: freeze active AND mutating op on a gated resource
+// AND namespace not exempt AND subject not exempt.
 func Decide(cfg Config, frozen bool, r Request) Decision {
 	if !frozen {
 		return Decision{false, "freeze not active"}
@@ -69,11 +81,16 @@ func Decide(cfg Config, frozen bool, r Request) Decision {
 	if !mutatingOps[strings.ToUpper(r.Operation)] {
 		return Decision{false, "not a mutating operation"}
 	}
-	if r.Subresource != "" {
-		return Decision{false, "subresource (status/scale) never gated"}
-	}
 	if !gated(cfg, r) {
+		if r.Subresource != "" {
+			return Decision{false, "subresource not in gated set"}
+		}
 		return Decision{false, "resource not in gated set"}
+	}
+	for _, ns := range cfg.ExemptNamespaces {
+		if r.Namespace == ns {
+			return Decision{false, "namespace exempt"}
+		}
 	}
 	if exempt(cfg, r) {
 		return Decision{false, "subject exempt"}
@@ -82,8 +99,12 @@ func Decide(cfg Config, frozen bool, r Request) Decision {
 }
 
 func gated(cfg Config, r Request) bool {
+	want := r.Resource
+	if r.Subresource != "" {
+		want += "/" + r.Subresource
+	}
 	for _, g := range cfg.GatedResources {
-		if g.Group == r.Group && g.Resource == r.Resource {
+		if g.Group == r.Group && g.Resource == want {
 			return true
 		}
 	}
@@ -114,6 +135,13 @@ func exempt(cfg Config, r Request) bool {
 	}
 	if cfg.ExemptNodes && (strings.HasPrefix(r.Username, "system:node:") || hasGroup(r.Groups, "system:nodes")) {
 		return true
+	}
+	if cfg.ExemptSystemComponents {
+		for _, u := range SystemComponentUsers {
+			if r.Username == u {
+				return true
+			}
+		}
 	}
 	return false
 }
